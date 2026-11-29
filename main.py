@@ -9,8 +9,9 @@ from pathlib import Path
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import Message
+from aiogram.types import Message, FSInputFile
 from dotenv import load_dotenv
+from gtts import gTTS
 
 # Загружаем переменные из файла .env
 load_dotenv()
@@ -124,43 +125,62 @@ async def voice_handler(message: Message):
         differences = analysis.get("differences") or {}
         errors = differences.get("errors", [])
 
-        # Формируем сообщение
+        # Формируем текстовый результат на английском
         response = (
-            "Результаты проверки произношения:\n\n"
-            f"Общая оценка: {score}/100\n"
-            f"Точность произношения: {accuracy}\n"
-            f"Беглость речи: {fluency}\n"
-            f"Интонация: {prosodic}\n\n"
-            "Ошибки:\n"
+            "Your pronunciation results:\n\n"
+            f"Overall score: {score} out of 100\n"
+            f"Pronunciation accuracy: {accuracy}\n"
+            f"Fluency: {fluency}\n"
+            f"Intonation: {prosodic}\n\n"
+            "Pronunciation mistakes:\n"
         )
 
         if errors:
             for error in errors:
-                word = error.get("word", "Неизвестное слово")
-                expected = error.get("expected", "Нет данных")
-                actual = error.get("actual") or "Не произнесено"
+                word = error.get("word", "Unknown word")
+                expected = error.get("expected", "Not available")
+                actual = error.get("actual") or "Not pronounced"
 
                 response += (
-                    f"\nСлово: {word}\n"
-                    f"Правильно: {expected}\n"
-                    f"Произнесено: {actual}\n"
+                    f"\nWord: {word}\n"
+                    f"Correct pronunciation: {expected}\n"
+                    f"Your pronunciation: {actual}\n"
                 )
         else:
-            response += "Ошибок не обнаружено."
+            response += "No mistakes detected."
 
         # Проверяем надёжность оценки
         if not analysis.get("reliable", True):
             reasons = analysis.get("reasons", [])
 
             response += (
-                "\n\nВнимание: оценка может быть неточной."
+                "\n\nWarning: The assessment may be inaccurate."
             )
 
             if reasons:
-                response += "\nПричина: " + "; ".join(reasons)
+                response += "\nReason: " + "; ".join(reasons)
 
-        # Отправляем результат пользователю
+        # Отправляем текстовый результат
         await message.answer(response)
+
+        # Создаём путь для временного MP3-файла
+        audio_response_path = AUDIO_DIR / "response.mp3"
+
+        try:
+            # Генерируем английскую озвучку
+            tts = gTTS(text=response, lang="en")
+            tts.save(str(audio_response_path))
+
+            # Отправляем аудио как голосовое сообщение
+            audio_file = FSInputFile(audio_response_path)
+
+            await message.answer_voice(voice=audio_file)
+
+        finally:
+            # Удаляем MP3 после отправки
+            if audio_response_path.exists():
+                audio_response_path.unlink()
+                print("Временный MP3-файл удалён.")
 
     except FileNotFoundError:
         await message.answer(
@@ -189,4 +209,3 @@ async def main():
 # Точка входа в программу
 if __name__ == "__main__":
     asyncio.run(main())
-
