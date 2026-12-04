@@ -1,67 +1,135 @@
+
 import asyncio
 import os
 import time
 import subprocess
 import json
 from pathlib import Path
+
 import pyttsx3
+from openai import OpenAI
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import (
-    Message, CallbackQuery, FSInputFile, InlineKeyboardMarkup, InlineKeyboardButton
+    Message,
+    CallbackQuery,
+    FSInputFile,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton
 )
 from dotenv import load_dotenv
 
 import database as db
 
+
 # ==========================================
 # НАСТРОЙКИ
 # ==========================================
 load_dotenv()
+
 BOT_TOKEN = os.getenv("BOT_TOKEN")
+VSEGPT_API_KEY = os.getenv("VSEGPT_API_KEY")
+
+if not BOT_TOKEN:
+    raise ValueError("Не найден BOT_TOKEN в .env")
+
+if not VSEGPT_API_KEY:
+    raise ValueError("Не найден VSEGPT_API_KEY в .env")
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
 
+client = OpenAI(
+    api_key=VSEGPT_API_KEY,
+    base_url="https://api.vsegpt.ru/v1",
+    timeout=30.0,
+    max_retries=0
+)
+
+MODEL = "openai/gpt-4o-mini"
+
 AUDIO_DIR = Path(__file__).parent / "audio"
 AUDIO_DIR.mkdir(exist_ok=True)
+
 
 # ==========================================
 # ГЕНЕРАЦИЯ ГОЛОСА (pyttsx3)
 # ==========================================
 def create_voice_message(text: str, filename: str):
     engine = pyttsx3.init()
-    voices = engine.getProperty('voices')
-    is_russian = any('а' <= c <= 'я' for c in text.lower())
-    
+    voices = engine.getProperty("voices")
+
+    is_russian = any(
+        "а" <= c <= "я" for c in text.lower()
+    )
+
     for voice in voices:
-        if is_russian and 'ru' in voice.id.lower():
-            engine.setProperty('voice', voice.id)
+        voice_info = (
+            voice.name.lower() + " " + voice.id.lower()
+        )
+
+        if is_russian and (
+            "ru" in voice_info
+            or "russian" in voice_info
+            or "irina" in voice_info
+            or "pavel" in voice_info
+        ):
+            engine.setProperty("voice", voice.id)
             break
-        elif not is_russian and 'en' in voice.id.lower():
-            engine.setProperty('voice', voice.id)
+
+        elif not is_russian and (
+            "en" in voice_info
+            or "english" in voice_info
+            or "david" in voice_info
+            or "zira" in voice_info
+        ):
+            engine.setProperty("voice", voice.id)
             break
-            
-    engine.setProperty('rate', 150)
+
+    engine.setProperty("rate", 150)
+
     filepath = AUDIO_DIR / filename
+
     engine.save_to_file(text, str(filepath))
     engine.runAndWait()
+
     return filepath
 
+
 async def send_voice(message: Message, text: str):
-    filename = f"voice_{message.from_user.id}_{int(time.time())}.wav"
+    filename = (
+        f"voice_{message.from_user.id}_{int(time.time() * 1000)}.wav"
+    )
+
+    filepath = AUDIO_DIR / filename
+
     try:
-        filepath = await asyncio.to_thread(create_voice_message, text, filename)
-        await message.answer_voice(voice=FSInputFile(filepath))
-        os.remove(filepath)
+        filepath = await asyncio.to_thread(
+            create_voice_message,
+            text,
+            filename
+        )
+
+        await message.answer_voice(
+            voice=FSInputFile(filepath)
+        )
+
     except Exception as e:
         print(f"Ошибка озвучки: {e}")
+
+    finally:
+        if filepath.exists():
+            filepath.unlink()
+
 
 # ==========================================
 # ПРОВЕРКА ПРОИЗНОШЕНИЯ (OpenPronounce)
 # ==========================================
-async def check_pronunciation(audio_path: str, expected_text: str) -> int:
+async def check_pronunciation(
+    audio_path: str,
+    expected_text: str
+):
     process_env = os.environ.copy()
     process_env["PYTHONIOENCODING"] = "utf-8"
     process_env["PYTHONUTF8"] = "1"
@@ -69,140 +137,546 @@ async def check_pronunciation(audio_path: str, expected_text: str) -> int:
     try:
         result = await asyncio.to_thread(
             subprocess.run,
-            ["openpronounce", audio_path, expected_text, "--json"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", env=process_env
+            [
+                "openpronounce",
+                audio_path,
+                expected_text,
+                "--json"
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=process_env
         )
-        
+
         if result.returncode == 0:
             analysis = json.loads(result.stdout)
-            return int(analysis.get("score", 0))
-        else:
-            print(f"Ошибка OpenPronounce: {result.stderr}")
-            return 0
+
+            score = int(analysis.get("score", 0))
+
+            differences = analysis.get("differences", {})
+            errors = differences.get("errors", [])
+
+            if not errors:
+                errors = analysis.get("errors", [])
+
+            return score, errors
+
+        print(f"Ошибка OpenPronounce: {result.stderr}")
+        return 0, []
+
     except Exception as e:
-        print(f"Ошибка проверки: {e}")
-        return 0
+        print(f"Ошибка проверки произношения: {e}")
+        return 0, []
+
+
+# ==========================================
+# ГЕНЕРАЦИЯ ОБЪЯСНЕНИЯ ЧЕРЕЗ VseGPT
+# ==========================================
+def generate_explanation_sync(
+    expected_phrase: str,
+    score: int,
+    json_errors
+) -> str:
+
+    prompt = (
+        f"Пользователь пытался сказать фразу "
+        f"'{expected_phrase}', но получил оценку {score}/100. "
+        f"Ошибки: {json.dumps(json_errors, ensure_ascii=False)}. "
+        f"Объясни на русском, как исправить эти ошибки, "
+        f"простыми словами."
+    )
+
+    response = client.chat.completions.create(
+        model=MODEL,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "Ты доброжелательный преподаватель английского языка. "
+                    "Объясняй произношение на русском языке. "
+                    "Используй простые слова. "
+                    "Обращай внимание на конкретные звуки и слова. "
+                    "Не придумывай ошибки, которых нет в результатах. "
+                    "Давай короткие и понятные рекомендации."
+                )
+            },
+            {
+                "role": "user",
+                "content": prompt
+            }
+        ],
+        temperature=0.5
+    )
+
+    explanation = response.choices[0].message.content
+
+    if not explanation:
+        raise ValueError("VseGPT вернул пустой ответ")
+
+    return explanation.strip()
+
+
+async def generate_explanation(
+    expected_phrase: str,
+    score: int,
+    json_errors
+):
+    try:
+        explanation = await asyncio.to_thread(
+            generate_explanation_sync,
+            expected_phrase,
+            score,
+            json_errors
+        )
+
+        return explanation
+
+    except Exception as e:
+        print(f"Ошибка VseGPT: {e}")
+        return None
+
 
 # ==========================================
 # ОБРАБОТКА /start
 # ==========================================
 @dp.message(CommandStart())
 async def start_handler(message: Message):
+
     db.create_user(message.from_user.id)
     user = db.get_user(message.from_user.id)
-    
-    if user['test_completed'] == 0:
-        await message.answer("Привет! Давай определим твой уровень. Ответь на вопрос:")
-        await message.answer("Как переводится 'Hello'?", 
-                             reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                                 [InlineKeyboardButton(text="Привет", callback_data="q1_correct")],
-                                 [InlineKeyboardButton(text="Пока", callback_data="q1_wrong")]
-                             ]))
+
+    if user["test_completed"] == 0:
+
+        await message.answer(
+            "Привет! Давай определим твой уровень. "
+            "Ответь на вопрос:"
+        )
+
+        await message.answer(
+            "Как переводится 'Hello'?",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[
+                    [
+                        InlineKeyboardButton(
+                            text="Привет",
+                            callback_data="q1_correct"
+                        )
+                    ],
+                    [
+                        InlineKeyboardButton(
+                            text="Пока",
+                            callback_data="q1_wrong"
+                        )
+                    ]
+                ]
+            )
+        )
+
     else:
-        await show_lessons(message, user['level'])
+        await show_lessons(message, user["level"])
+
 
 # ==========================================
 # ДЕРЕВО УРОКОВ
 # ==========================================
 async def show_lessons(message: Message, level: str):
+
     lessons = db.get_lessons(level)
     user = db.get_user(message.from_user.id)
-    completed = json.loads(user['completed_lessons']) if user['completed_lessons'] else []
-    
+
+    completed = (
+        json.loads(user["completed_lessons"])
+        if user["completed_lessons"]
+        else []
+    )
+
+    completed = [int(x) for x in completed]
+
     keyboard = []
-    for lesson in lessons:
-        is_completed = "✅" if lesson['lesson_id'] in completed else ""
-        keyboard.append([InlineKeyboardButton(text=f"Урок {lesson['lesson_id']}: {lesson['lesson_name']} {is_completed}", 
-                                              callback_data=f"lesson_{lesson['lesson_id']}")])
-    
-    await message.answer(f"📚 Твой уровень: {level}\nXP: {user['xp']}\n\nВыбери урок:", 
-                         reply_markup=InlineKeyboardMarkup(inline_keyboard=keyboard))
+
+    for index, lesson in enumerate(lessons):
+
+        lesson_id = int(lesson["lesson_id"])
+        is_completed = lesson_id in completed
+
+        previous_lessons = lessons[:index]
+
+        is_locked = any(
+            int(previous["lesson_id"]) not in completed
+            for previous in previous_lessons
+        )
+
+        if is_completed:
+            button_text = (
+                f"Урок {lesson_id}: "
+                f"{lesson['lesson_name']} ✅"
+            )
+
+        elif is_locked:
+            button_text = (
+                f"Урок {lesson_id}: "
+                f"{lesson['lesson_name']} 🔒"
+            )
+
+        else:
+            button_text = (
+                f"Урок {lesson_id}: "
+                f"{lesson['lesson_name']} 🔓"
+            )
+
+        keyboard.append([
+            InlineKeyboardButton(
+                text=button_text,
+                callback_data=f"lesson_{lesson_id}"
+            )
+        ])
+
+    await message.answer(
+        f"📚 Твой уровень: {level}\n"
+        f"⭐ XP: {user['xp']}\n\n"
+        f"Выбери урок:",
+        reply_markup=InlineKeyboardMarkup(
+            inline_keyboard=keyboard
+        )
+    )
+
 
 # ==========================================
-# ОБРАБОТКА КНОПОК
+# ОБРАБОТКА ТЕСТА
 # ==========================================
 @dp.callback_query(F.data.startswith("q1_"))
 async def test_handler(callback: CallbackQuery):
-    db.set_test_completed(callback.from_user.id, "Beginner")
-    await callback.message.delete()
-    await callback.message.answer("Тест пройден! Твой уровень: Beginner.")
-    user = db.get_user(callback.from_user.id)
-    await show_lessons(callback.message, user['level'])
 
-@dp.callback_query(F.data.startswith("lesson_"))
-async def lesson_start(callback: CallbackQuery):
-    lesson_id = int(callback.data.split("_")[1])
-    user_id = callback.from_user.id
-    user = db.get_user(user_id)
-    
-    phrase = db.get_lesson_phrase(user['level'], lesson_id, 1)
-    
-    if not phrase:
-        await callback.message.answer("Фразы для этого урока закончились.")
-        return
-        
-    db.update_progress(user_id, lesson_id=lesson_id, phrase_order=1)
-    await callback.message.answer(f"🎯 Урок {lesson_id}. Фраза:\n\n{phrase}\n\nПослушай и повтори:")
-    await send_voice(callback.message, phrase)
-    await callback.message.answer("Отправь мне голосовое сообщение с этой фразой.")
+    db.set_test_completed(
+        callback.from_user.id,
+        "Beginner"
+    )
+
+    await callback.answer()
+    await callback.message.delete()
+
+    await callback.message.answer(
+        "Тест пройден! Твой уровень: Beginner."
+    )
+
+    user = db.get_user(callback.from_user.id)
+
+    await show_lessons(
+        callback.message,
+        user["level"]
+    )
+
 
 # ==========================================
-# ОБРАБОТКА ГОЛОСОВЫХ (С РЕАЛЬНОЙ ПРОВЕРКОЙ)
+# НАЧАЛО УРОКА
+# ==========================================
+@dp.callback_query(F.data.startswith("lesson_"))
+async def lesson_start(callback: CallbackQuery):
+
+    lesson_id = int(callback.data.split("_")[1])
+    user_id = callback.from_user.id
+
+    user = db.get_user(user_id)
+    lessons = db.get_lessons(user["level"])
+
+    completed = (
+        json.loads(user["completed_lessons"])
+        if user["completed_lessons"]
+        else []
+    )
+
+    completed = [int(x) for x in completed]
+
+    selected_index = None
+
+    for index, lesson in enumerate(lessons):
+        if int(lesson["lesson_id"]) == lesson_id:
+            selected_index = index
+            break
+
+    if selected_index is None:
+        await callback.answer(
+            "Этот урок недоступен.",
+            show_alert=True
+        )
+        return
+
+    previous_lessons = lessons[:selected_index]
+
+    for previous in previous_lessons:
+
+        previous_id = int(previous["lesson_id"])
+
+        if previous_id not in completed:
+            await callback.answer(
+                f"Сначала пройди Урок {previous_id}!",
+                show_alert=True
+            )
+            return
+
+    phrase = db.get_lesson_phrase(
+        user["level"],
+        lesson_id,
+        1
+    )
+
+    if not phrase:
+        await callback.answer(
+            "Фразы для этого урока закончились.",
+            show_alert=True
+        )
+        return
+
+    db.update_progress(
+        user_id,
+        lesson_id=lesson_id,
+        phrase_order=1
+    )
+
+    await callback.answer()
+
+    await callback.message.answer(
+        f"🎯 Урок {lesson_id}. Фраза:\n\n"
+        f"{phrase}\n\n"
+        f"Послушай и повтори:"
+    )
+
+    await send_voice(callback.message, phrase)
+
+    await callback.message.answer(
+        "Отправь мне голосовое сообщение с этой фразой."
+    )
+
+
+# ==========================================
+# ОБРАБОТКА ГОЛОСОВЫХ СООБЩЕНИЙ
 # ==========================================
 @dp.message(F.voice)
 async def voice_handler(message: Message):
+
     user = db.get_user(message.from_user.id)
-    if not user['active_lesson_id']:
-        await message.answer("Сначала выбери урок из дерева.")
+
+    if not user["active_lesson_id"]:
+        await message.answer(
+            "Сначала выбери урок из дерева."
+        )
         return
 
-    await message.answer("🎧 Слушаю твоё произношение...")
-    
-    # Скачиваем голосовое
+    await message.answer(
+        "🎧 Слушаю твоё произношение..."
+    )
+
     timestamp = int(time.time() * 1000)
-    file_path = AUDIO_DIR / f"{message.from_user.id}_{timestamp}.ogg"
-    
+
+    ogg_path = AUDIO_DIR / (
+        f"{message.from_user.id}_{timestamp}.ogg"
+    )
+
+    wav_path = AUDIO_DIR / (
+        f"{message.from_user.id}_{timestamp}.wav"
+    )
+
     try:
-        telegram_file = await bot.get_file(message.voice.file_id)
-        await bot.download_file(telegram_file.file_path, destination=file_path)
-        
-        # Получаем текущую фразу из БД
-        expected_phrase = db.get_lesson_phrase(user['level'], user['active_lesson_id'], user['phrase_order'])
-        
-        # ПРОВЕРКА
-        score = await check_pronunciation(str(file_path), expected_phrase)
-        
-        if score >= 70: # Снизил порог до 70, чтобы не было слишком сложно
-            next_phrase_order = user['phrase_order'] + 1
-            db.update_progress(message.from_user.id, lesson_id=user['active_lesson_id'], phrase_order=next_phrase_order, xp_add=50)
-            
-            new_phrase = db.get_lesson_phrase(user['level'], user['active_lesson_id'], next_phrase_order)
-            
-            await message.answer(f"🎉 Отлично! Оценка: {score}/100. +50 XP.")
-            
+
+        # 1. Скачиваем OGG
+        telegram_file = await bot.get_file(
+            message.voice.file_id
+        )
+
+        await bot.download_file(
+            telegram_file.file_path,
+            destination=ogg_path
+        )
+
+        # 2. Конвертируем OGG в WAV
+        conversion = await asyncio.to_thread(
+            subprocess.run,
+            [
+                "ffmpeg",
+                "-y",
+                "-i", str(ogg_path),
+                str(wav_path)
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace"
+        )
+
+        if conversion.returncode != 0 or not wav_path.exists():
+
+            print(f"Ошибка FFmpeg: {conversion.stderr}")
+
+            await message.answer(
+                "Не удалось обработать аудио. "
+                "Проверь установку FFmpeg."
+            )
+            return
+
+        # 3. Получаем ожидаемую фразу
+        expected_phrase = db.get_lesson_phrase(
+            user["level"],
+            user["active_lesson_id"],
+            user["phrase_order"]
+        )
+
+        if not expected_phrase:
+            await message.answer(
+                "Не удалось найти текущую фразу."
+            )
+            return
+
+        # 4. Проверяем произношение
+        score, json_errors = await check_pronunciation(
+            str(wav_path),
+            expected_phrase
+        )
+
+        # ======================================
+        # ВЕТКА 1: УСПЕШНОЕ ПРОИЗНОШЕНИЕ
+        # ======================================
+        if score >= 70:
+
+            next_phrase_order = user["phrase_order"] + 1
+
+            db.update_progress(
+                message.from_user.id,
+                lesson_id=user["active_lesson_id"],
+                phrase_order=next_phrase_order,
+                xp_add=50
+            )
+
+            new_phrase = db.get_lesson_phrase(
+                user["level"],
+                user["active_lesson_id"],
+                next_phrase_order
+            )
+
+            await message.answer(
+                f"🎉 Отлично! Ты прошёл эту фразу!\n"
+                f"📊 Оценка: {score}/100\n"
+                f"⭐ +50 XP!"
+            )
+
+            # Переходим к следующей фразе
             if new_phrase:
-                await message.answer(f"Следующая фраза:\n\n{new_phrase}")
-                await send_voice(message, new_phrase)
+
+                await message.answer(
+                    f"➡️ Следующая фраза:\n\n"
+                    f"{new_phrase}"
+                )
+
+                await send_voice(
+                    message,
+                    new_phrase
+                )
+
+                await message.answer(
+                    "Отправь голосовое сообщение "
+                    "с новой фразой."
+                )
+
             else:
-                await message.answer("🏆 Урок полностью пройден! Возвращайся в меню.")
-                await show_lessons(message, user['level'])
-        else:
-            await message.answer(f"📉 Оценка: {score}/100. Попробуй произнести фразу ещё раз, четче!")
-            
+
+                await message.answer(
+                    "🏆 Урок полностью пройден!\n"
+                    "Следующий урок теперь доступен."
+                )
+
+                await show_lessons(
+                    message,
+                    user["level"]
+                )
+
+            # ВАЖНО:
+            # При оценке >= 70 объяснение от ИИ не запрашиваем.
+            return
+
+        # ======================================
+        # ВЕТКА 2: ОЦЕНКА НИЖЕ 70
+        # ======================================
+        await message.answer(
+            f"📉 Оценка: {score}/100.\n"
+            f"Пока недостаточно для прохождения."
+        )
+
+        await message.answer(
+            "🧠 Анализирую ошибки произношения..."
+        )
+
+        # Запрашиваем объяснение только при score < 70
+        explanation = await generate_explanation(
+            expected_phrase,
+            score,
+            json_errors
+        )
+
+        # Если VseGPT недоступен — простое сообщение
+        if not explanation:
+
+            await message.answer(
+                f"Оценка {score}. "
+                f"Попробуй произнести фразу четче и медленнее."
+            )
+
+            return
+
+        # Отправляем текстовый разбор
+        await message.answer(
+            f"📖 Разбор твоего произношения:\n\n"
+            f"{explanation}"
+        )
+
+        # Озвучиваем разбор
+        await send_voice(
+            message,
+            explanation
+        )
+
+        # Просим повторить фразу
+        await message.answer(
+            "🔁 Попробуй произнести фразу ещё раз, "
+            "учитывая рекомендации."
+        )
+
     except Exception as e:
-        print(f"Ошибка: {e}")
-        await message.answer("Произошла ошибка при проверке. Попробуй еще раз.")
+
+        print(f"Ошибка обработки голосового: {e}")
+
+        await message.answer(
+            "Произошла ошибка при проверке. "
+            "Попробуй ещё раз."
+        )
+
     finally:
-        if file_path.exists():
-            file_path.unlink()
+
+        # Удаляем оба аудиофайла
+        for audio_file in (ogg_path, wav_path):
+
+            try:
+                if audio_file.exists():
+                    audio_file.unlink()
+                    print(f"Удалён файл: {audio_file}")
+
+            except Exception as e:
+                print(
+                    f"Не удалось удалить {audio_file}: {e}"
+                )
+
 
 # ==========================================
 # ЗАПУСК
 # ==========================================
 async def main():
+
     db.init_db()
+
     print("Бот-школа запущен!")
+
     await dp.start_polling(bot)
+
 
 if __name__ == "__main__":
     asyncio.run(main())

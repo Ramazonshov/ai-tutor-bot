@@ -3,3 +3,4 @@ venv/
 audio/
 __pycache__/
 *.wav
+school.db
