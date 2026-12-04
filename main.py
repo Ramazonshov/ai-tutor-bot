@@ -10,7 +10,7 @@ import pyttsx3
 from openai import OpenAI
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.filters import CommandStart
+from aiogram.filters import CommandStart, Command
 from aiogram.types import (
     Message,
     CallbackQuery,
@@ -226,7 +226,7 @@ async def generate_explanation(
     try:
         explanation = await asyncio.to_thread(
             generate_explanation_sync,
-            expected_phrase,
+            english,
             score,
             json_errors
         )
@@ -279,12 +279,105 @@ async def start_handler(message: Message):
 
 
 # ==========================================
+# МОЙ ПРОФИЛЬ И СМЕНА УРОВНЯ
+# ==========================================
+@dp.message(Command("profile"))
+async def profile_handler(message: Message):
+    stats = db.get_profile_stats(message.from_user.id)
+
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Сменить уровень",
+                    callback_data="change_level"
+                )
+            ]
+        ]
+    )
+
+    await message.answer(
+        "👤 Мой профиль\n\n"
+        f"📘 Твой уровень: {stats['level']}\n"
+        f"⭐ Твой XP: {stats['xp']}\n"
+        f"📚 Пройдено уроков: "
+        f"{stats['completed_count']} из {stats['total_lessons']}",
+        reply_markup=keyboard
+    )
+
+
+@dp.callback_query(F.data == "change_level")
+async def change_level_handler(callback: CallbackQuery):
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(
+                text="Beginner",
+                callback_data="set_level:Beginner"
+            )],
+            [InlineKeyboardButton(
+                text="Elementary",
+                callback_data="set_level:Elementary"
+            )],
+            [InlineKeyboardButton(
+                text="Pre-Intermediate",
+                callback_data="set_level:Pre-Intermediate"
+            )]
+        ]
+    )
+
+    await callback.answer()
+    await callback.message.answer(
+        "Выбери новый уровень английского:\n\n"
+        "При смене уровня прогресс уроков будет сброшен. "
+        "Накопленный XP сохранится.",
+        reply_markup=keyboard
+    )
+
+
+@dp.callback_query(F.data.startswith("set_level:"))
+async def set_level_handler(callback: CallbackQuery):
+    level = callback.data.split(":", 1)[1]
+    changed = db.set_user_level(callback.from_user.id, level)
+
+    await callback.answer("Уровень обновлён!")
+
+    if changed:
+        await callback.message.answer(
+            f"✅ Твой уровень изменён на {level}.\n"
+            "Прогресс уроков сброшен, XP сохранён."
+        )
+    else:
+        await callback.message.answer(
+            f"Твой уровень уже установлен: {level}. "
+            "Прогресс не изменён."
+        )
+
+    await show_lessons(callback.message, level)
+
+
+# ==========================================
 # ДЕРЕВО УРОКОВ
 # ==========================================
 async def show_lessons(message: Message, level: str):
 
     lessons = db.get_lessons(level)
     user = db.get_user(message.from_user.id)
+
+    if not lessons:
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(
+                    text="Сменить уровень",
+                    callback_data="change_level"
+                )]
+            ]
+        )
+        await message.answer(
+            f"📚 Для уровня {level} пока нет добавленных уроков.\n"
+            "Выбери другой уровень или добавь уроки в database.py.",
+            reply_markup=keyboard
+        )
+        return
 
     completed = (
         json.loads(user["completed_lessons"])
@@ -416,18 +509,20 @@ async def lesson_start(callback: CallbackQuery):
             )
             return
 
-    phrase = db.get_lesson_phrase(
+    phrase_data = db.get_lesson_phrase(
         user["level"],
         lesson_id,
         1
     )
 
-    if not phrase:
+    if not phrase_data:
         await callback.answer(
             "Фразы для этого урока закончились.",
             show_alert=True
         )
         return
+
+    english, russian = phrase_data
 
     db.update_progress(
         user_id,
@@ -438,12 +533,12 @@ async def lesson_start(callback: CallbackQuery):
     await callback.answer()
 
     await callback.message.answer(
-        f"🎯 Урок {lesson_id}. Фраза:\n\n"
-        f"{phrase}\n\n"
+        f"🎯 Урок {lesson_id}. Фраза:\n"
+        f"{english} ({russian})\n"
         f"Послушай и повтори:"
     )
 
-    await send_voice(callback.message, phrase)
+    await send_voice(callback.message, english)
 
     await callback.message.answer(
         "Отправь мне голосовое сообщение с этой фразой."
@@ -516,22 +611,24 @@ async def voice_handler(message: Message):
             return
 
         # 3. Получаем ожидаемую фразу
-        expected_phrase = db.get_lesson_phrase(
+        phrase_data = db.get_lesson_phrase(
             user["level"],
             user["active_lesson_id"],
             user["phrase_order"]
         )
 
-        if not expected_phrase:
+        if not phrase_data:
             await message.answer(
                 "Не удалось найти текущую фразу."
             )
             return
 
-        # 4. Проверяем произношение
+        english, russian = phrase_data
+
+        # 4. Проверяем произношение только английской фразы
         score, json_errors = await check_pronunciation(
             str(wav_path),
-            expected_phrase
+            english
         )
 
         # ======================================
@@ -548,7 +645,7 @@ async def voice_handler(message: Message):
                 xp_add=50
             )
 
-            new_phrase = db.get_lesson_phrase(
+            next_phrase_data = db.get_lesson_phrase(
                 user["level"],
                 user["active_lesson_id"],
                 next_phrase_order
@@ -561,16 +658,18 @@ async def voice_handler(message: Message):
             )
 
             # Переходим к следующей фразе
-            if new_phrase:
+            if next_phrase_data:
+                next_english, next_russian = next_phrase_data
 
                 await message.answer(
-                    f"➡️ Следующая фраза:\n\n"
-                    f"{new_phrase}"
+                    f"➡️ Следующая фраза:\n"
+                    f"{next_english} ({next_russian})\n"
+                    f"Послушай и повтори:"
                 )
 
                 await send_voice(
                     message,
-                    new_phrase
+                    next_english
                 )
 
                 await message.answer(
@@ -608,7 +707,7 @@ async def voice_handler(message: Message):
 
         # Запрашиваем объяснение только при score < 70
         explanation = await generate_explanation(
-            expected_phrase,
+            english,
             score,
             json_errors
         )
