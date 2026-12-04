@@ -18,7 +18,9 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     LabeledPrice,
-    PreCheckoutQuery
+    PreCheckoutQuery,
+    ReplyKeyboardMarkup,
+    KeyboardButton
 )
 from dotenv import load_dotenv
 
@@ -52,12 +54,47 @@ client = OpenAI(
 MODEL = "openai/gpt-4o-mini"
 
 # Бесплатный тариф: максимум три успешно пройденные фразы за календарный день.
-DAILY_FREE_LIMIT = 99999
+DAILY_FREE_LIMIT = 3
 SUBSCRIPTION_PRICE_STARS = 50
 SUBSCRIPTION_PAYLOAD = "english_school_subscription_50_stars"
 
+
+def main_reply_keyboard(user_id: int) -> ReplyKeyboardMarkup:
+    """Постоянная клавиатура главного меню с учётом наличия ошибок."""
+    user = db.get_user(user_id)
+    has_mistakes = bool(
+        db.get_latest_mistake(user_id, level=user["level"])
+    )
+    mistakes_button = (
+        "🔥 Мои ошибки" if has_mistakes else "Ошибок нет"
+    )
+
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [
+                KeyboardButton(text="📚 Уроки"),
+                KeyboardButton(text="👤 Профиль")
+            ],
+            [KeyboardButton(text=mistakes_button)]
+        ],
+        resize_keyboard=True,
+        is_persistent=True
+    )
+
+
+async def show_main_reply_keyboard(message: Message, user_id: int):
+    """Показывает/обновляет постоянную клавиатуру в чате."""
+    await message.answer(
+        "⌨️ Главное меню",
+        reply_markup=main_reply_keyboard(user_id)
+    )
+
 AUDIO_DIR = Path(__file__).parent / "audio"
 AUDIO_DIR.mkdir(exist_ok=True)
+
+# Сообщения с текущей фразой: user_id -> aiogram Message.
+# Используется, чтобы редактировать фразу вместо отправки новой.
+active_prompt_messages = {}
 
 
 # ==========================================
@@ -175,6 +212,10 @@ async def buy_subscription_handler(callback: CallbackQuery):
         return
 
     await callback.answer()
+    try:
+        await callback.message.delete()
+    except Exception as e:
+        print(f"Не удалось удалить меню перед оплатой: {e}")
     await send_subscription_invoice(callback.message)
 
 
@@ -373,7 +414,8 @@ async def start_handler(message: Message):
 
         await message.answer(
             "Привет! Давай определим твой уровень. "
-            "Ответь на вопрос:"
+            "Ответь на вопрос:",
+            reply_markup=main_reply_keyboard(message.from_user.id)
         )
 
         await message.answer(
@@ -397,24 +439,27 @@ async def start_handler(message: Message):
         )
 
     else:
+        await show_main_reply_keyboard(message, message.from_user.id)
         await show_lessons(message, user["level"])
 
 
 # ==========================================
 # МОЙ ПРОФИЛЬ И СМЕНА УРОВНЯ
 # ==========================================
-@dp.message(Command("profile"))
-async def profile_handler(message: Message):
-    stats = db.get_profile_stats(message.from_user.id)
+async def show_profile(message: Message, user_id: int):
+    """Показывает профиль; user_id передаём отдельно для callback-сообщений."""
+    stats = db.get_profile_stats(user_id)
 
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
-            [
-                InlineKeyboardButton(
-                    text="Сменить уровень",
-                    callback_data="change_level"
-                )
-            ]
+            [InlineKeyboardButton(
+                text="Сменить уровень",
+                callback_data="change_level"
+            )],
+            [InlineKeyboardButton(
+                text="⬅️ К урокам",
+                callback_data="back_to_menu"
+            )]
         ]
     )
 
@@ -426,6 +471,43 @@ async def profile_handler(message: Message):
         f"{stats['completed_count']} из {stats['total_lessons']}",
         reply_markup=keyboard
     )
+
+
+@dp.message(Command("profile"))
+async def profile_handler(message: Message):
+    await show_main_reply_keyboard(message, message.from_user.id)
+    await show_profile(message, message.from_user.id)
+
+
+@dp.message(F.text == "📚 Уроки")
+async def reply_lessons_handler(message: Message):
+    user = db.get_user(message.from_user.id)
+    await show_main_reply_keyboard(message, message.from_user.id)
+    await show_lessons(message, user["level"])
+
+
+@dp.message(F.text == "👤 Профиль")
+async def reply_profile_handler(message: Message):
+    await show_main_reply_keyboard(message, message.from_user.id)
+    await show_profile(message, message.from_user.id)
+
+
+@dp.message(F.text == "Ошибок нет")
+async def no_mistakes_handler(message: Message):
+    await message.answer(
+        "🎉 У тебя пока нет сохранённых ошибок. Продолжай заниматься!",
+        reply_markup=main_reply_keyboard(message.from_user.id)
+    )
+
+
+@dp.callback_query(F.data == "show_profile")
+async def show_profile_callback(callback: CallbackQuery):
+    await callback.answer()
+    try:
+        await callback.message.delete()
+    except Exception as e:
+        print(f"Не удалось удалить старое меню профиля: {e}")
+    await show_profile(callback.message, callback.from_user.id)
 
 
 @dp.callback_query(F.data == "change_level")
@@ -448,6 +530,10 @@ async def change_level_handler(callback: CallbackQuery):
     )
 
     await callback.answer()
+    try:
+        await callback.message.delete()
+    except Exception as e:
+        print(f"Не удалось удалить старое меню смены уровня: {e}")
     await callback.message.answer(
         "Выбери новый уровень английского:\n\n"
         "При смене уровня прогресс уроков будет сброшен. "
@@ -460,8 +546,13 @@ async def change_level_handler(callback: CallbackQuery):
 async def set_level_handler(callback: CallbackQuery):
     level = callback.data.split(":", 1)[1]
     changed = db.set_user_level(callback.from_user.id, level)
+    active_prompt_messages.pop(callback.from_user.id, None)
 
     await callback.answer("Уровень обновлён!")
+    try:
+        await callback.message.delete()
+    except Exception as e:
+        print(f"Не удалось удалить старое меню уровня: {e}")
 
     if changed:
         await callback.message.answer(
@@ -478,12 +569,36 @@ async def set_level_handler(callback: CallbackQuery):
 
 
 # ==========================================
-# ДЕРЕВО УРОКОВ
+# ДЕРЕВО УРОКОВ И КНОПКИ НАВИГАЦИИ
 # ==========================================
+def lesson_navigation_keyboard():
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(
+            text="⬅️ Назад к урокам",
+            callback_data="back_to_menu"
+        )]]
+    )
+
+
+def make_lesson_progress(level: str, lesson_id: int, phrase_order: int) -> str:
+    """Создаёт текстовый прогресс-бар по фактическому числу фраз в уроке."""
+    total = db.get_lesson_phrase_count(level, lesson_id)
+    if total <= 0:
+        return f"🎯 Урок {lesson_id}"
+
+    current = max(1, min(phrase_order, total))
+    bar = "■" * current + "□" * (total - current)
+    return (
+        f"🎯 Урок {lesson_id}. Фраза {current} из {total}:\n"
+        f"[{bar}] {current}/{total}"
+    )
+
+
 async def show_lessons(message: Message, level: str):
 
     lessons = db.get_lessons(level)
-    user = db.get_user(message.from_user.id)
+    user_id = message.chat.id
+    user = db.get_user(user_id)
 
     if not lessons:
         keyboard = InlineKeyboardMarkup(
@@ -491,6 +606,10 @@ async def show_lessons(message: Message, level: str):
                 [InlineKeyboardButton(
                     text="Сменить уровень",
                     callback_data="change_level"
+                )],
+                [InlineKeyboardButton(
+                    text="🏆 Мой прогресс",
+                    callback_data="show_profile"
                 )]
             ]
         )
@@ -548,6 +667,18 @@ async def show_lessons(message: Message, level: str):
             )
         ])
 
+    keyboard.append([InlineKeyboardButton(
+        text="🏆 Мой прогресс",
+        callback_data="show_profile"
+    )])
+
+    # Показываем повторение ошибок только если они есть на текущем уровне.
+    if db.get_latest_mistake(user_id, level=level):
+        keyboard.append([InlineKeyboardButton(
+            text="🔥 Повторить мои ошибки",
+            callback_data="repeat_mistakes"
+        )])
+
     await message.answer(
         f"📚 Твой уровень: {level}\n"
         f"⭐ XP: {user['xp']}\n\n"
@@ -556,6 +687,74 @@ async def show_lessons(message: Message, level: str):
             inline_keyboard=keyboard
         )
     )
+
+
+@dp.callback_query(F.data == "back_to_menu")
+async def back_to_menu_handler(callback: CallbackQuery):
+    # Сбрасываем текущую тренировку, не затрагивая общий прогресс и XP.
+    db.clear_active_lesson(callback.from_user.id)
+    user = db.get_user(callback.from_user.id)
+    await callback.answer("Возвращаемся к списку уроков")
+    try:
+        await callback.message.delete()
+    except Exception as e:
+        print(f"Не удалось удалить сообщение перед возвратом в меню: {e}")
+    active_prompt_messages.pop(callback.from_user.id, None)
+    await show_lessons(callback.message, user["level"])
+
+
+async def start_mistake_review(message: Message, user_id: int):
+    """Запускает тренировку последней ошибки из inline- или Reply-кнопки."""
+    user = db.get_user(user_id)
+    mistake = db.get_latest_mistake(user_id, level=user["level"])
+
+    if not mistake:
+        await message.answer(
+            "🎉 Ошибок нет, ты молодец!",
+            reply_markup=main_reply_keyboard(user_id)
+        )
+        return
+
+    phrase_data = db.get_lesson_phrase(
+        mistake["level"],
+        mistake["lesson_id"],
+        mistake["phrase_order"]
+    )
+    russian = phrase_data[1] if phrase_data else "Повтори эту фразу"
+
+    db.start_mistake_review(
+        user_id,
+        mistake["id"],
+        mistake["lesson_id"],
+        mistake["phrase_order"]
+    )
+
+    prompt = await message.answer(
+        "🔥 Повторение ошибки\n"
+        f"🗣️ {mistake['phrase_english']} ({russian})\n"
+        "🎧 Послушай и повтори\n"
+        "🎤 Жду твою запись! Говори громко и чётко.",
+        reply_markup=lesson_navigation_keyboard()
+    )
+    active_prompt_messages[user_id] = prompt
+    await send_voice(message, mistake["phrase_english"])
+
+
+@dp.callback_query(F.data == "repeat_mistakes")
+async def repeat_mistakes_handler(callback: CallbackQuery):
+    await callback.answer("Начинаем повторение ошибок")
+    try:
+        await callback.message.delete()
+    except Exception as e:
+        print(f"Не удалось удалить меню повторения ошибок: {e}")
+
+    await start_mistake_review(callback.message, callback.from_user.id)
+
+
+@dp.message(F.text == "🔥 Мои ошибки")
+async def reply_mistakes_handler(message: Message):
+    await show_main_reply_keyboard(message, message.from_user.id)
+    await start_mistake_review(message, message.from_user.id)
 
 
 # ==========================================
@@ -573,7 +772,8 @@ async def test_handler(callback: CallbackQuery):
     await callback.message.delete()
 
     await callback.message.answer(
-        "Тест пройден! Твой уровень: Beginner."
+        "Тест пройден! Твой уровень: Beginner.",
+        reply_markup=main_reply_keyboard(callback.from_user.id)
     )
 
     user = db.get_user(callback.from_user.id)
@@ -587,12 +787,9 @@ async def test_handler(callback: CallbackQuery):
 # ==========================================
 # НАЧАЛО УРОКА
 # ==========================================
-@dp.callback_query(F.data.startswith("lesson_"))
-async def lesson_start(callback: CallbackQuery):
-
-    lesson_id = int(callback.data.split("_")[1])
+async def launch_lesson(callback: CallbackQuery, lesson_id: int):
+    """Запускает урок после проверки доступа; вызывается и из меню, и из подтверждения."""
     user_id = callback.from_user.id
-
     user = db.get_user(user_id)
     lessons = db.get_lessons(user["level"])
 
@@ -601,29 +798,20 @@ async def lesson_start(callback: CallbackQuery):
         if user["completed_lessons"]
         else []
     )
-
     completed = [int(x) for x in completed]
 
-    selected_index = None
-
-    for index, lesson in enumerate(lessons):
-        if int(lesson["lesson_id"]) == lesson_id:
-            selected_index = index
-            break
+    selected_index = next(
+        (i for i, lesson in enumerate(lessons)
+         if int(lesson["lesson_id"]) == lesson_id),
+        None
+    )
 
     if selected_index is None:
-        await callback.answer(
-            "Этот урок недоступен.",
-            show_alert=True
-        )
+        await callback.answer("Этот урок недоступен.", show_alert=True)
         return
 
-    previous_lessons = lessons[:selected_index]
-
-    for previous in previous_lessons:
-
+    for previous in lessons[:selected_index]:
         previous_id = int(previous["lesson_id"])
-
         if previous_id not in completed:
             await callback.answer(
                 f"Сначала пройди Урок {previous_id}!",
@@ -631,51 +819,102 @@ async def lesson_start(callback: CallbackQuery):
             )
             return
 
-    # Не показываем новую фразу, если бесплатный дневной лимит исчерпан.
     if (
         not db.get_user_is_subscribed(user_id)
         and db.get_daily_phrases_count(user_id) >= DAILY_FREE_LIMIT
     ):
         await callback.answer()
+        try:
+            await callback.message.delete()
+        except Exception as e:
+            print(f"Не удалось удалить меню перед лимитом: {e}")
         await send_daily_limit_message(callback.message)
         return
 
-    phrase_data = db.get_lesson_phrase(
-        user["level"],
-        lesson_id,
-        1
-    )
-
+    phrase_data = db.get_lesson_phrase(user["level"], lesson_id, 1)
     if not phrase_data:
-        await callback.answer(
-            "Фразы для этого урока закончились.",
-            show_alert=True
-        )
+        await callback.answer("Фразы для этого урока закончились.", show_alert=True)
         return
 
     english, russian = phrase_data
-
-    db.update_progress(
-        user_id,
-        lesson_id=lesson_id,
-        phrase_order=1
-    )
+    active_prompt_messages.pop(user_id, None)
+    db.clear_active_lesson(user_id)
+    db.update_progress(user_id, lesson_id=lesson_id, phrase_order=1)
 
     await callback.answer()
+    try:
+        await callback.message.delete()
+    except Exception as e:
+        print(f"Не удалось удалить старое меню уроков: {e}")
 
-    await callback.message.answer(
-        f"🎯 Урок {lesson_id}. Фраза:\n"
-        f"{english} ({russian})\n"
-        f"Послушай и повтори:"
+    progress_text = make_lesson_progress(user["level"], lesson_id, 1)
+    prompt = await callback.message.answer(
+        f"{progress_text}\n\n"
+        f"🗣️ {english} ({russian})\n"
+        "🎧 Послушай пример и повтори.\n"
+        "🎤 Жду твою запись! Говори громко и чётко.",
+        reply_markup=lesson_navigation_keyboard()
     )
-
+    active_prompt_messages[user_id] = prompt
     await send_voice(callback.message, english)
 
-    await callback.message.answer(
-        "Отправь мне голосовое сообщение с этой фразой."
+
+@dp.callback_query(F.data.startswith("lesson_"))
+async def lesson_start(callback: CallbackQuery):
+    lesson_id = int(callback.data.split("_")[1])
+    user = db.get_user(callback.from_user.id)
+    completed = (
+        json.loads(user["completed_lessons"])
+        if user["completed_lessons"]
+        else []
     )
+    completed = [int(x) for x in completed]
+
+    if lesson_id in completed:
+        await callback.answer(
+            "Ты уже проходил этот урок. Хочешь пройти его заново?",
+            show_alert=True
+        )
+        try:
+            await callback.message.delete()
+        except Exception as e:
+            print(f"Не удалось удалить меню перед подтверждением: {e}")
+
+        keyboard = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text="Да, заново",
+                callback_data=f"replay_lesson:{lesson_id}"
+            )],
+            [InlineKeyboardButton(
+                text="Нет, в меню",
+                callback_data="cancel_replay"
+            )]
+        ])
+        await callback.message.answer(
+            f"🔁 Урок {lesson_id} уже пройден.\n"
+            "Хочешь повторить его с первой фразы?",
+            reply_markup=keyboard
+        )
+        return
+
+    await launch_lesson(callback, lesson_id)
 
 
+@dp.callback_query(F.data.startswith("replay_lesson:"))
+async def replay_lesson_handler(callback: CallbackQuery):
+    lesson_id = int(callback.data.split(":", 1)[1])
+    await launch_lesson(callback, lesson_id)
+
+
+@dp.callback_query(F.data == "cancel_replay")
+async def cancel_replay_handler(callback: CallbackQuery):
+    user = db.get_user(callback.from_user.id)
+    await callback.answer("Возвращаемся к урокам")
+    try:
+        await callback.message.delete()
+    except Exception as e:
+        print(f"Не удалось удалить подтверждение повтора: {e}")
+    await show_lessons(callback.message, user["level"])
 # ==========================================
 # ОБРАБОТКА ГОЛОСОВЫХ СООБЩЕНИЙ
 # ==========================================
@@ -687,6 +926,19 @@ async def voice_handler(message: Message):
     if not user["active_lesson_id"]:
         await message.answer(
             "Сначала выбери урок из дерева."
+        )
+        return
+
+    active_mistake_id = user["active_mistake_id"]
+    active_mistake = (
+        db.get_mistake_by_id(message.from_user.id, active_mistake_id)
+        if active_mistake_id else None
+    )
+
+    if active_mistake_id and not active_mistake:
+        db.clear_active_lesson(message.from_user.id)
+        await message.answer(
+            "Эта ошибка уже удалена. Выбери тренировку в меню."
         )
         return
 
@@ -748,22 +1000,38 @@ async def voice_handler(message: Message):
             )
             return
 
-        # 3. Получаем ожидаемую фразу
-        phrase_data = db.get_lesson_phrase(
-            user["level"],
-            user["active_lesson_id"],
-            user["phrase_order"]
-        )
-
-        if not phrase_data:
-            await message.answer(
-                "Не удалось найти текущую фразу."
+        # 3. Получаем ожидаемую фразу: из урока или из списка ошибок.
+        if active_mistake:
+            current_level = active_mistake["level"]
+            current_lesson_id = active_mistake["lesson_id"]
+            current_phrase_order = active_mistake["phrase_order"]
+            english = active_mistake["phrase_english"]
+            phrase_data = db.get_lesson_phrase(
+                current_level,
+                current_lesson_id,
+                current_phrase_order
             )
-            return
+            russian = phrase_data[1] if phrase_data else ""
+        else:
+            current_level = user["level"]
+            current_lesson_id = user["active_lesson_id"]
+            current_phrase_order = user["phrase_order"]
+            phrase_data = db.get_lesson_phrase(
+                current_level,
+                current_lesson_id,
+                current_phrase_order
+            )
 
-        english, russian = phrase_data
+            if not phrase_data:
+                await message.answer(
+                    "Не удалось найти текущую фразу."
+                )
+                return
 
-        # 4. Проверяем произношение только английской фразы
+            english, russian = phrase_data
+
+        # 4. Проверяем произношение. check_pronunciation возвращает score
+        # и список ошибок; список передаётся ИИ, а фраза сохраняется в mistakes.
         score, json_errors = await check_pronunciation(
             str(wav_path),
             english
@@ -773,6 +1041,54 @@ async def voice_handler(message: Message):
         # ВЕТКА 1: УСПЕШНОЕ ПРОИЗНОШЕНИЕ
         # ======================================
         if score >= 70:
+
+            # Успешное повторение ошибки: удаляем только эту запись и
+            # не двигаем обычный урок на следующую фразу.
+            if active_mistake:
+                daily_count = None
+                if not user["is_subscribed"]:
+                    daily_count = db.increment_daily_phrases(
+                        message.from_user.id,
+                        DAILY_FREE_LIMIT
+                    )
+                    if daily_count is None:
+                        await send_daily_limit_message(message)
+                        return
+
+                db.delete_mistake(
+                    message.from_user.id,
+                    active_mistake["id"]
+                )
+                db.add_xp(message.from_user.id, 50)
+                db.clear_active_lesson(message.from_user.id)
+                old_prompt = active_prompt_messages.pop(message.from_user.id, None)
+
+                praise = (
+                    "🔥 ОГОНЬ! Идеальное произношение!\n"
+                    if score >= 90
+                    else "🎉 Отлично! Ошибка исправлена!\n"
+                )
+                result_text = (
+                    f"{praise}"
+                    f"📊 Оценка: {score}/100\n"
+                    "⭐ +50 XP! Фраза удалена из списка ошибок."
+                )
+                if old_prompt:
+                    try:
+                        await old_prompt.edit_text(result_text)
+                    except Exception as e:
+                        print(f"Не удалось обновить сообщение ошибки: {e}")
+                        await message.answer(result_text)
+                else:
+                    await message.answer(result_text)
+
+                # После удаления ошибки обновляем текст постоянной кнопки:
+                # если ошибок больше нет, она станет «Ошибок нет».
+                await show_main_reply_keyboard(message, message.from_user.id)
+                await show_lessons(message, user["level"])
+                if daily_count == DAILY_FREE_LIMIT:
+                    await send_daily_limit_message(message)
+                return
 
             daily_count = None
             if not user["is_subscribed"]:
@@ -787,23 +1103,28 @@ async def voice_handler(message: Message):
                     await send_daily_limit_message(message)
                     return
 
-            next_phrase_order = user["phrase_order"] + 1
+            next_phrase_order = current_phrase_order + 1
 
             db.update_progress(
                 message.from_user.id,
-                lesson_id=user["active_lesson_id"],
+                lesson_id=current_lesson_id,
                 phrase_order=next_phrase_order,
                 xp_add=50
             )
 
             next_phrase_data = db.get_lesson_phrase(
-                user["level"],
-                user["active_lesson_id"],
+                current_level,
+                current_lesson_id,
                 next_phrase_order
             )
 
+            praise = (
+                "🔥 ОГОНЬ! Идеальное произношение!\n"
+                if score >= 90
+                else "🎉 Отлично! Ты прошёл эту фразу!\n"
+            )
             await message.answer(
-                f"🎉 Отлично! Ты прошёл эту фразу!\n"
+                f"{praise}"
                 f"📊 Оценка: {score}/100\n"
                 f"⭐ +50 XP!"
             )
@@ -816,7 +1137,7 @@ async def voice_handler(message: Message):
                         "🏆 Урок полностью пройден!\n"
                         "Следующий урок теперь доступен."
                     )
-                    await show_lessons(message, user["level"])
+                    await show_lessons(message, current_level)
 
                 await send_daily_limit_message(message)
                 return
@@ -825,33 +1146,58 @@ async def voice_handler(message: Message):
             if next_phrase_data:
                 next_english, next_russian = next_phrase_data
 
-                await message.answer(
+                progress_text = make_lesson_progress(
+                    current_level,
+                    current_lesson_id,
+                    next_phrase_order
+                )
+                next_prompt_text = (
+                    f"{progress_text}\n\n"
                     f"➡️ Следующая фраза:\n"
-                    f"{next_english} ({next_russian})\n"
-                    f"Послушай и повтори:"
+                    f"🗣️ {next_english} ({next_russian})\n"
+                    "🎧 Послушай пример и повтори.\n"
+                    "🎤 Жду твою запись! Говори громко и чётко."
                 )
+                previous_prompt = active_prompt_messages.get(message.from_user.id)
+                if previous_prompt:
+                    try:
+                        await previous_prompt.edit_text(
+                            next_prompt_text,
+                            reply_markup=lesson_navigation_keyboard()
+                        )
+                        active_prompt_messages[message.from_user.id] = previous_prompt
+                    except Exception as e:
+                        print(f"Не удалось отредактировать фразу, отправляю новую: {e}")
+                        new_prompt = await message.answer(
+                            next_prompt_text,
+                            reply_markup=lesson_navigation_keyboard()
+                        )
+                        active_prompt_messages[message.from_user.id] = new_prompt
+                else:
+                    new_prompt = await message.answer(
+                        next_prompt_text,
+                        reply_markup=lesson_navigation_keyboard()
+                    )
+                    active_prompt_messages[message.from_user.id] = new_prompt
 
-                await send_voice(
-                    message,
-                    next_english
-                )
-
-                await message.answer(
-                    "Отправь голосовое сообщение "
-                    "с новой фразой."
-                )
+                await send_voice(message, next_english)
 
             else:
-
-                await message.answer(
+                completion_text = (
                     "🏆 Урок полностью пройден!\n"
                     "Следующий урок теперь доступен."
                 )
+                previous_prompt = active_prompt_messages.pop(message.from_user.id, None)
+                if previous_prompt:
+                    try:
+                        await previous_prompt.edit_text(completion_text)
+                    except Exception as e:
+                        print(f"Не удалось обновить сообщение урока: {e}")
+                        await message.answer(completion_text)
+                else:
+                    await message.answer(completion_text)
 
-                await show_lessons(
-                    message,
-                    user["level"]
-                )
+                await show_lessons(message, current_level)
 
             # ВАЖНО:
             # При оценке >= 70 объяснение от ИИ не запрашиваем.
@@ -860,9 +1206,18 @@ async def voice_handler(message: Message):
         # ======================================
         # ВЕТКА 2: ОЦЕНКА НИЖЕ 70
         # ======================================
+        db.save_mistake(
+            telegram_id=message.from_user.id,
+            level=current_level,
+            lesson_id=current_lesson_id,
+            phrase_order=current_phrase_order,
+            phrase_english=english
+        )
+
         await message.answer(
             f"📉 Оценка: {score}/100.\n"
-            f"Пока недостаточно для прохождения."
+            "💪 Пока не получилось пройти фразу. Не сдавайся — попробуем ещё раз!",
+            reply_markup=main_reply_keyboard(message.from_user.id)
         )
 
         await message.answer(
@@ -880,8 +1235,8 @@ async def voice_handler(message: Message):
         if not explanation:
 
             await message.answer(
-                f"Оценка {score}. "
-                f"Попробуй произнести фразу четче и медленнее."
+                f"📊 Оценка: {score}/100.\n"
+                "🐢 Попробуй произнести фразу медленнее и чётче."
             )
 
             return

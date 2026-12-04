@@ -49,6 +49,10 @@ def init_db():
             conn, "users", "is_subscribed",
             "INTEGER NOT NULL DEFAULT 0"
         )
+        # Хранит ID ошибки, которую пользователь сейчас повторяет.
+        _add_column_if_missing(
+            conn, "users", "active_mistake_id", "INTEGER"
+        )
 
         conn.execute("""
             CREATE TABLE IF NOT EXISTS lessons (
@@ -72,6 +76,20 @@ def init_db():
                 currency TEXT NOT NULL,
                 payload TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+
+        # Слабые фразы пользователя. Одна запись на одну фразу и урок.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS mistakes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                level TEXT NOT NULL,
+                lesson_id INTEGER NOT NULL,
+                phrase_order INTEGER NOT NULL,
+                phrase_english TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (telegram_id, level, lesson_id, phrase_order)
             )
         """)
 
@@ -149,8 +167,8 @@ def set_user_level(telegram_id, level):
         conn.execute("""
             UPDATE users
             SET level = ?, completed_lessons = '[]',
-                active_lesson_id = NULL, phrase_order = 1,
-                test_completed = 1
+                active_lesson_id = NULL, active_mistake_id = NULL,
+                phrase_order = 1, test_completed = 1
             WHERE telegram_id = ?
         """, (level, telegram_id))
         conn.commit()
@@ -182,6 +200,17 @@ def get_lesson_phrase(level, lesson_id, order):
 
 def get_lesson_phrase_with_translation(level, lesson_id, order):
     return get_lesson_phrase(level, lesson_id, order)
+
+
+def get_lesson_phrase_count(level, lesson_id):
+    """Возвращает общее количество фраз в конкретном уроке."""
+    with get_connection() as conn:
+        row = conn.execute("""
+            SELECT COUNT(*) AS total
+            FROM lessons
+            WHERE level = ? AND lesson_id = ?
+        """, (level, lesson_id)).fetchone()
+        return int(row["total"] or 0)
 
 
 def get_lesson_count(level):
@@ -300,6 +329,94 @@ def increment_daily_phrases(telegram_id, daily_limit=3):
         return int(row["daily_phrases_count"])
 
 
+
+def save_mistake(telegram_id, level, lesson_id, phrase_order, phrase_english):
+    """Сохраняет неудачно произнесённую фразу (без дубликатов одной позиции)."""
+    create_user(telegram_id)
+    with get_connection() as conn:
+        conn.execute("""
+            INSERT INTO mistakes
+                (telegram_id, level, lesson_id, phrase_order, phrase_english)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(telegram_id, level, lesson_id, phrase_order)
+            DO UPDATE SET
+                phrase_english = excluded.phrase_english,
+                created_at = CURRENT_TIMESTAMP
+        """, (telegram_id, level, lesson_id, phrase_order, phrase_english))
+        conn.commit()
+
+
+def get_latest_mistake(telegram_id, level=None):
+    """Возвращает последнюю ошибку; при level ищет только в выбранном уровне."""
+    with get_connection() as conn:
+        if level is None:
+            return conn.execute("""
+                SELECT * FROM mistakes
+                WHERE telegram_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+            """, (telegram_id,)).fetchone()
+        return conn.execute("""
+            SELECT * FROM mistakes
+            WHERE telegram_id = ? AND level = ?
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+        """, (telegram_id, level)).fetchone()
+
+
+def get_mistake_by_id(telegram_id, mistake_id):
+    with get_connection() as conn:
+        return conn.execute("""
+            SELECT * FROM mistakes
+            WHERE telegram_id = ? AND id = ?
+        """, (telegram_id, mistake_id)).fetchone()
+
+
+def delete_mistake(telegram_id, mistake_id):
+    with get_connection() as conn:
+        conn.execute(
+            "DELETE FROM mistakes WHERE telegram_id = ? AND id = ?",
+            (telegram_id, mistake_id)
+        )
+        conn.commit()
+
+
+def start_mistake_review(telegram_id, mistake_id, lesson_id, phrase_order):
+    """Активирует режим повторения ошибки, не меняя общий прогресс уроков."""
+    create_user(telegram_id)
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE users
+            SET active_lesson_id = ?, phrase_order = ?, active_mistake_id = ?
+            WHERE telegram_id = ?
+        """, (lesson_id, phrase_order, mistake_id, telegram_id))
+        conn.commit()
+
+
+def clear_active_lesson(telegram_id):
+    """Завершает текущую тренировку/повторение, не меняя XP и прогресс."""
+    create_user(telegram_id)
+    with get_connection() as conn:
+        conn.execute("""
+            UPDATE users
+            SET active_lesson_id = NULL,
+                active_mistake_id = NULL,
+                phrase_order = 1
+            WHERE telegram_id = ?
+        """, (telegram_id,))
+        conn.commit()
+
+
+def add_xp(telegram_id, amount):
+    create_user(telegram_id)
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE users SET xp = xp + ? WHERE telegram_id = ?",
+            (amount, telegram_id)
+        )
+        conn.commit()
+
+
 def update_progress(telegram_id, lesson_id=None, phrase_order=None, xp_add=0):
     create_user(telegram_id)
     with get_connection() as conn:
@@ -323,14 +440,24 @@ def update_progress(telegram_id, lesson_id=None, phrase_order=None, xp_add=0):
                 (current_xp, telegram_id)
             )
 
-        if phrase_order == 4 and lesson_id is not None:
-            if lesson_id not in completed:
-                completed.append(lesson_id)
-            conn.execute("""
-                UPDATE users
-                SET completed_lessons = ?, active_lesson_id = NULL,
-                    phrase_order = 1
-                WHERE telegram_id = ?
-            """, (json.dumps(completed), telegram_id))
+        if phrase_order is not None and lesson_id is not None:
+            total_row = conn.execute("""
+                SELECT COUNT(*) AS total
+                FROM lessons
+                WHERE level = ? AND lesson_id = ?
+            """, (user["level"], lesson_id)).fetchone()
+            total_phrases = int(total_row["total"] or 0)
+
+            # phrase_order становится total + 1 после прохождения
+            # последней фразы, поэтому урок завершается автоматически.
+            if total_phrases > 0 and phrase_order > total_phrases:
+                if lesson_id not in completed:
+                    completed.append(lesson_id)
+                conn.execute("""
+                    UPDATE users
+                    SET completed_lessons = ?, active_lesson_id = NULL,
+                        phrase_order = 1
+                    WHERE telegram_id = ?
+                """, (json.dumps(completed), telegram_id))
 
         conn.commit()
