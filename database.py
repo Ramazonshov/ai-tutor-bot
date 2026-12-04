@@ -1,5 +1,6 @@
 import sqlite3
 import json
+from datetime import date
 
 DB_NAME = "school.db"
 
@@ -10,6 +11,16 @@ def get_connection():
     conn = sqlite3.connect(DB_NAME)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _add_column_if_missing(conn, table, column, definition):
+    """Безопасная миграция: добавляет колонку, только если её ещё нет."""
+    columns = {
+        row["name"]
+        for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+    }
+    if column not in columns:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
 
 def init_db():
@@ -26,6 +37,19 @@ def init_db():
             )
         """)
 
+        # Миграция существующей базы: старые пользователи и их XP сохраняются.
+        _add_column_if_missing(
+            conn, "users", "daily_phrases_count",
+            "INTEGER NOT NULL DEFAULT 0"
+        )
+        _add_column_if_missing(
+            conn, "users", "last_active_date", "TEXT"
+        )
+        _add_column_if_missing(
+            conn, "users", "is_subscribed",
+            "INTEGER NOT NULL DEFAULT 0"
+        )
+
         conn.execute("""
             CREATE TABLE IF NOT EXISTS lessons (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -35,6 +59,19 @@ def init_db():
                 phrase_english TEXT NOT NULL,
                 phrase_russian TEXT NOT NULL,
                 phrase_order INTEGER NOT NULL
+            )
+        """)
+
+        # Храним Telegram charge ID, чтобы не активировать один платёж повторно.
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS star_payments (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                telegram_id INTEGER NOT NULL,
+                charge_id TEXT NOT NULL UNIQUE,
+                amount INTEGER NOT NULL,
+                currency TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
@@ -76,7 +113,6 @@ def create_user(telegram_id):
 
 def get_user(telegram_id):
     create_user(telegram_id)
-
     with get_connection() as conn:
         return conn.execute(
             "SELECT * FROM users WHERE telegram_id = ?",
@@ -86,7 +122,6 @@ def get_user(telegram_id):
 
 def set_test_completed(telegram_id, level):
     create_user(telegram_id)
-
     with get_connection() as conn:
         conn.execute("""
             UPDATE users
@@ -97,16 +132,11 @@ def set_test_completed(telegram_id, level):
 
 
 def set_user_level(telegram_id, level):
-    """
-    Устанавливает уровень.
-    При переключении сбрасывает прогресс уроков, но сохраняет XP.
-    Возвращает True, если уровень изменился.
-    """
+    """Меняет уровень и сбрасывает прогресс уроков, сохраняя XP и подписку."""
     if level not in LEVELS:
         raise ValueError(f"Неизвестный уровень: {level}")
 
     create_user(telegram_id)
-
     with get_connection() as conn:
         user = conn.execute(
             "SELECT level FROM users WHERE telegram_id = ?",
@@ -118,14 +148,11 @@ def set_user_level(telegram_id, level):
 
         conn.execute("""
             UPDATE users
-            SET level = ?,
-                completed_lessons = '[]',
-                active_lesson_id = NULL,
-                phrase_order = 1,
+            SET level = ?, completed_lessons = '[]',
+                active_lesson_id = NULL, phrase_order = 1,
                 test_completed = 1
             WHERE telegram_id = ?
         """, (level, telegram_id))
-
         conn.commit()
         return True
 
@@ -148,15 +175,12 @@ def get_lesson_phrase(level, lesson_id, order):
             FROM lessons
             WHERE level = ? AND lesson_id = ? AND phrase_order = ?
         """, (level, lesson_id, order)).fetchone()
-
         if row is None:
             return None
-
         return row["phrase_english"], row["phrase_russian"]
 
 
 def get_lesson_phrase_with_translation(level, lesson_id, order):
-    """Совместимый псевдоним: возвращает тот же кортеж из двух строк."""
     return get_lesson_phrase(level, lesson_id, order)
 
 
@@ -164,32 +188,25 @@ def get_lesson_count(level):
     with get_connection() as conn:
         row = conn.execute("""
             SELECT COUNT(DISTINCT lesson_id) AS total
-            FROM lessons
-            WHERE level = ?
+            FROM lessons WHERE level = ?
         """, (level,)).fetchone()
-
         return row["total"]
 
 
 def get_profile_stats(telegram_id):
     user = get_user(telegram_id)
-
     completed_ids = (
         json.loads(user["completed_lessons"])
-        if user["completed_lessons"]
-        else []
+        if user["completed_lessons"] else []
     )
     completed_ids = {int(item) for item in completed_ids}
 
     with get_connection() as conn:
         lesson_rows = conn.execute("""
-            SELECT DISTINCT lesson_id
-            FROM lessons
-            WHERE level = ?
+            SELECT DISTINCT lesson_id FROM lessons WHERE level = ?
         """, (user["level"],)).fetchall()
 
     current_level_ids = {int(row["lesson_id"]) for row in lesson_rows}
-
     return {
         "level": user["level"],
         "xp": user["xp"],
@@ -198,22 +215,98 @@ def get_profile_stats(telegram_id):
     }
 
 
+def get_user_is_subscribed(telegram_id):
+    user = get_user(telegram_id)
+    return bool(user["is_subscribed"])
+
+
+def activate_subscription(telegram_id, charge_id, amount, currency, payload):
+    """Записывает платёж один раз и включает постоянный доступ без лимита."""
+    create_user(telegram_id)
+    with get_connection() as conn:
+        try:
+            conn.execute("""
+                INSERT INTO star_payments
+                (telegram_id, charge_id, amount, currency, payload)
+                VALUES (?, ?, ?, ?, ?)
+            """, (telegram_id, charge_id, amount, currency, payload))
+        except sqlite3.IntegrityError:
+            # Такой charge_id уже был обработан.
+            return False
+
+        conn.execute(
+            "UPDATE users SET is_subscribed = 1 WHERE telegram_id = ?",
+            (telegram_id,)
+        )
+        conn.commit()
+        return True
+
+
+def get_daily_phrases_count(telegram_id):
+    """Возвращает счётчик за сегодня; при смене даты начинает новый день."""
+    create_user(telegram_id)
+    today = date.today().isoformat()
+    with get_connection() as conn:
+        user = conn.execute("""
+            SELECT daily_phrases_count, last_active_date
+            FROM users WHERE telegram_id = ?
+        """, (telegram_id,)).fetchone()
+
+        if user["last_active_date"] != today:
+            conn.execute("""
+                UPDATE users
+                SET daily_phrases_count = 0, last_active_date = ?
+                WHERE telegram_id = ?
+            """, (today, telegram_id))
+            conn.commit()
+            return 0
+
+        return int(user["daily_phrases_count"] or 0)
+
+
+def increment_daily_phrases(telegram_id, daily_limit=3):
+    """Атомарно учитывает одну успешно пройденную фразу.
+
+    Возвращает новое значение счётчика или None, если лимит уже исчерпан.
+    """
+    create_user(telegram_id)
+    today = date.today().isoformat()
+    with get_connection() as conn:
+        # BEGIN IMMEDIATE не даёт двум параллельным обработчикам
+        # одновременно превысить лимит бесплатных фраз.
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""
+            UPDATE users
+            SET daily_phrases_count = 0, last_active_date = ?
+            WHERE telegram_id = ? AND
+                  (last_active_date IS NULL OR last_active_date != ?)
+        """, (today, telegram_id, today))
+
+        cursor = conn.execute("""
+            UPDATE users
+            SET daily_phrases_count = daily_phrases_count + 1
+            WHERE telegram_id = ? AND daily_phrases_count < ?
+        """, (telegram_id, daily_limit))
+
+        if cursor.rowcount == 0:
+            conn.commit()
+            return None
+
+        row = conn.execute(
+            "SELECT daily_phrases_count FROM users WHERE telegram_id = ?",
+            (telegram_id,)
+        ).fetchone()
+        conn.commit()
+        return int(row["daily_phrases_count"])
+
+
 def update_progress(telegram_id, lesson_id=None, phrase_order=None, xp_add=0):
+    create_user(telegram_id)
     with get_connection() as conn:
         user = conn.execute(
             "SELECT * FROM users WHERE telegram_id = ?",
             (telegram_id,)
         ).fetchone()
-
-        if user is None:
-            conn.execute(
-                "INSERT OR IGNORE INTO users (telegram_id) VALUES (?)",
-                (telegram_id,)
-            )
-            user = conn.execute(
-                "SELECT * FROM users WHERE telegram_id = ?",
-                (telegram_id,)
-            ).fetchone()
 
         current_xp = user["xp"] + xp_add
         completed = json.loads(user["completed_lessons"])
@@ -233,11 +326,9 @@ def update_progress(telegram_id, lesson_id=None, phrase_order=None, xp_add=0):
         if phrase_order == 4 and lesson_id is not None:
             if lesson_id not in completed:
                 completed.append(lesson_id)
-
             conn.execute("""
                 UPDATE users
-                SET completed_lessons = ?,
-                    active_lesson_id = NULL,
+                SET completed_lessons = ?, active_lesson_id = NULL,
                     phrase_order = 1
                 WHERE telegram_id = ?
             """, (json.dumps(completed), telegram_id))

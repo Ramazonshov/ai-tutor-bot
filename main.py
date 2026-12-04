@@ -16,7 +16,9 @@ from aiogram.types import (
     CallbackQuery,
     FSInputFile,
     InlineKeyboardMarkup,
-    InlineKeyboardButton
+    InlineKeyboardButton,
+    LabeledPrice,
+    PreCheckoutQuery
 )
 from dotenv import load_dotenv
 
@@ -48,6 +50,11 @@ client = OpenAI(
 )
 
 MODEL = "openai/gpt-4o-mini"
+
+# Бесплатный тариф: максимум три успешно пройденные фразы за календарный день.
+DAILY_FREE_LIMIT = 99999
+SUBSCRIPTION_PRICE_STARS = 50
+SUBSCRIPTION_PAYLOAD = "english_school_subscription_50_stars"
 
 AUDIO_DIR = Path(__file__).parent / "audio"
 AUDIO_DIR.mkdir(exist_ok=True)
@@ -121,6 +128,121 @@ async def send_voice(message: Message, text: str):
     finally:
         if filepath.exists():
             filepath.unlink()
+
+
+# ==========================================
+# ДНЕВНОЙ ЛИМИТ И TELEGRAM STARS
+# ==========================================
+async def send_daily_limit_message(message: Message):
+    keyboard = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(
+                text="Купить подписку за 50 ⭐",
+                callback_data="buy_subscription"
+            )]
+        ]
+    )
+    await message.answer(
+        "Дневной лимит бесплатных фраз исчерпан. "
+        "Купи подписку за 50 Stars ⭐",
+        reply_markup=keyboard
+    )
+
+
+async def send_subscription_invoice(message: Message):
+    # Для цифровых товаров в Telegram Stars provider_token не нужен.
+    # Передаём пустую строку; токен платёжного провайдера от BotFather
+    # для оплаты в XTR получать и вставлять не требуется.
+    await message.answer_invoice(
+        title="Подписка на онлайн-школу",
+        description="Доступ к тренировкам произношения без дневного лимита.",
+        payload=SUBSCRIPTION_PAYLOAD,
+        provider_token="",
+        currency="XTR",
+        prices=[
+            LabeledPrice(
+                label="Доступ без дневного лимита",
+                amount=SUBSCRIPTION_PRICE_STARS
+            )
+        ]
+    )
+
+
+@dp.callback_query(F.data == "buy_subscription")
+async def buy_subscription_handler(callback: CallbackQuery):
+    if db.get_user_is_subscribed(callback.from_user.id):
+        await callback.answer("Подписка уже активна.", show_alert=True)
+        return
+
+    await callback.answer()
+    await send_subscription_invoice(callback.message)
+
+
+@dp.pre_checkout_query()
+async def pre_checkout_handler(pre_checkout_query: PreCheckoutQuery):
+    # Проверяем заказ до подтверждения оплаты.
+    if pre_checkout_query.invoice_payload != SUBSCRIPTION_PAYLOAD:
+        await pre_checkout_query.answer(
+            ok=False,
+            error_message="Неизвестный товар. Обратись в поддержку."
+        )
+        return
+
+    if (
+        pre_checkout_query.currency != "XTR"
+        or pre_checkout_query.total_amount != SUBSCRIPTION_PRICE_STARS
+    ):
+        await pre_checkout_query.answer(
+            ok=False,
+            error_message="Неверная сумма платежа."
+        )
+        return
+
+    if db.get_user_is_subscribed(pre_checkout_query.from_user.id):
+        await pre_checkout_query.answer(
+            ok=False,
+            error_message="Подписка уже активирована."
+        )
+        return
+
+    await pre_checkout_query.answer(ok=True)
+
+
+@dp.message(F.successful_payment)
+async def successful_payment_handler(message: Message):
+    payment = message.successful_payment
+
+    # Не активируем доступ, если параметры платежа не совпадают с нашим счётом.
+    if (
+        payment.invoice_payload != SUBSCRIPTION_PAYLOAD
+        or payment.currency != "XTR"
+        or payment.total_amount != SUBSCRIPTION_PRICE_STARS
+    ):
+        await message.answer(
+            "Платёж получен, но его параметры не совпали с заказом. "
+            "Напиши в поддержку и сообщи Telegram ID платежа."
+        )
+        return
+
+    activated = db.activate_subscription(
+        telegram_id=message.from_user.id,
+        charge_id=payment.telegram_payment_charge_id,
+        amount=payment.total_amount,
+        currency=payment.currency,
+        payload=payment.invoice_payload
+    )
+
+    if activated:
+        await message.answer(
+            "🎉 Оплата прошла успешно!\n"
+            "⭐ Подписка активирована. Теперь ты можешь тренироваться "
+            "без дневного лимита фраз."
+        )
+    else:
+        # Повторный update с тем же charge_id не выдаёт повторную активацию.
+        await message.answer(
+            "Этот платёж уже был обработан. Подписка должна быть активна."
+        )
 
 
 # ==========================================
@@ -226,7 +348,7 @@ async def generate_explanation(
     try:
         explanation = await asyncio.to_thread(
             generate_explanation_sync,
-            english,
+            expected_phrase,
             score,
             json_errors
         )
@@ -509,6 +631,15 @@ async def lesson_start(callback: CallbackQuery):
             )
             return
 
+    # Не показываем новую фразу, если бесплатный дневной лимит исчерпан.
+    if (
+        not db.get_user_is_subscribed(user_id)
+        and db.get_daily_phrases_count(user_id) >= DAILY_FREE_LIMIT
+    ):
+        await callback.answer()
+        await send_daily_limit_message(callback.message)
+        return
+
     phrase_data = db.get_lesson_phrase(
         user["level"],
         lesson_id,
@@ -557,6 +688,13 @@ async def voice_handler(message: Message):
         await message.answer(
             "Сначала выбери урок из дерева."
         )
+        return
+
+    if (
+        not user["is_subscribed"]
+        and db.get_daily_phrases_count(message.from_user.id) >= DAILY_FREE_LIMIT
+    ):
+        await send_daily_limit_message(message)
         return
 
     await message.answer(
@@ -636,6 +774,19 @@ async def voice_handler(message: Message):
         # ======================================
         if score >= 70:
 
+            daily_count = None
+            if not user["is_subscribed"]:
+                daily_count = db.increment_daily_phrases(
+                    message.from_user.id,
+                    DAILY_FREE_LIMIT
+                )
+
+                # Atomic check also protects against two voice messages
+                # arriving almost simultaneously at the daily limit.
+                if daily_count is None:
+                    await send_daily_limit_message(message)
+                    return
+
             next_phrase_order = user["phrase_order"] + 1
 
             db.update_progress(
@@ -656,6 +807,19 @@ async def voice_handler(message: Message):
                 f"📊 Оценка: {score}/100\n"
                 f"⭐ +50 XP!"
             )
+
+            # После третьей успешно пройденной фразы за день
+            # бесплатный пользователь получает предложение купить доступ.
+            if daily_count == DAILY_FREE_LIMIT:
+                if not next_phrase_data:
+                    await message.answer(
+                        "🏆 Урок полностью пройден!\n"
+                        "Следующий урок теперь доступен."
+                    )
+                    await show_lessons(message, user["level"])
+
+                await send_daily_limit_message(message)
+                return
 
             # Переходим к следующей фразе
             if next_phrase_data:
