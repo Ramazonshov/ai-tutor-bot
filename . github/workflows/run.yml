@@ -1,0 +1,31 @@
+name: Run Telegram Bot
+
+on:
+  workflow_dispatch: # Это кнопка для ручного запуска
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350 # Максимум для бесплатного тарифа (почти 6 часов)
+
+    steps:
+    - name: Скачиваем код бота
+      uses: actions/checkout@v4
+
+    - name: Ставим Python 3.11
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Ставим FFmpeg
+      run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+    - name: Устанавливаем библиотеки
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+
+    - name: Запускаем бота!
+      env:
+        BOT_TOKEN: ${{ secrets.BOT_TOKEN }} # Токен берем из настроек
+      run: python main.py
